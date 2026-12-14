@@ -1,20 +1,23 @@
 // The window of the AI Worker setup. A thin shell: it shows the pages of a ui folder that ships next to it (so a change of
-// words or pages needs no new shell), runs the install program the installer names, reads its lines with aiw-steps and sends
+// words or pages needs no new shell), runs the install program the installer ships, reads its lines with aiw-steps and sends
 // the state to the page. It never asks for a password: install-steps.sh asks through the system (osascript, pkexec, UAC).
 // Cửa sổ cài đặt AI Worker. Một lớp vỏ mỏng: hiện các trang của thư mục ui đi kèm (nên đổi chữ hay đổi trang không cần vỏ
-// mới), chạy chương trình cài mà bộ cài chỉ định, đọc các dòng của nó bằng aiw-steps và gửi trạng thái cho trang. Vỏ không
-// bao giờ hỏi mật khẩu: install-steps.sh hỏi qua hệ điều hành (osascript, pkexec, UAC).
+// mới), chạy chương trình cài đi kèm bộ cài, đọc các dòng của nó bằng aiw-steps và gửi trạng thái cho trang. Vỏ không bao
+// giờ hỏi mật khẩu: install-steps.sh hỏi qua hệ điều hành (osascript, pkexec, UAC).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use aiw_steps::{Outcome, StepRun};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
-use tauri::{App, AppHandle, Assets, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{App, AppHandle, Assets, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 /// The folder of this program's files: Contents/Resources on a Mac, the program's own folder elsewhere.
 /// Thư mục chứa các file đi kèm: Contents/Resources trên Mac, chính thư mục của chương trình ở nơi khác.
@@ -32,6 +35,12 @@ fn resources() -> PathBuf {
 /// Thư mục ui: AIW_SETUP_UI nếu có (để thử trang mà không dựng), không thì "ui" trong thư mục đi kèm.
 fn ui_dir() -> PathBuf {
     std::env::var_os("AIW_SETUP_UI").map(PathBuf::from).unwrap_or_else(|| resources().join("ui"))
+}
+
+/// The folder of the install scripts: AIW_SETUP_DIR when set, else "setup" in the resources.
+/// Thư mục các script cài: AIW_SETUP_DIR nếu có, không thì "setup" trong thư mục đi kèm.
+fn setup_dir() -> PathBuf {
+    std::env::var_os("AIW_SETUP_DIR").map(PathBuf::from).unwrap_or_else(|| resources().join("setup"))
 }
 
 /// The pages, read from the ui folder at run time; the page built into the program says the folder is missing.
@@ -91,10 +100,11 @@ struct RunView {
     skills: u64,
     board: String,
     chrome: bool,
+    running: bool,
 }
 
-impl From<&StepRun> for RunView {
-    fn from(r: &StepRun) -> Self {
+impl RunView {
+    fn of(r: &StepRun, running: bool) -> Self {
         RunView {
             steps: r.steps.iter().map(|s| (s.id.clone(), s.state.word())).collect(),
             log: r.log.clone(),
@@ -108,35 +118,38 @@ impl From<&StepRun> for RunView {
             skills: r.skills,
             board: r.board_names.clone(),
             chrome: r.chrome_missing,
+            running,
         }
     }
 }
 
-/// The install program: AIW_SETUP_PROGRAM when set, else setup/install-steps.sh (Mac, Ubuntu) or
-/// setup\INSTALL-Windows.bat (Windows) in the resources.
-/// Chương trình cài: AIW_SETUP_PROGRAM nếu có, không thì setup/install-steps.sh (Mac, Ubuntu) hoặc
-/// setup\INSTALL-Windows.bat (Windows) trong thư mục đi kèm.
-fn install_program(args: &[String]) -> Command {
-    if let Some(p) = std::env::var_os("AIW_SETUP_PROGRAM") {
-        let mut c = Command::new(p);
-        c.args(args);
-        return c;
-    }
-    let setup = resources().join("setup");
-    if cfg!(windows) {
+/// One command of the install program, with the page's answers as environment: setup/install-steps.sh <command> (Mac, Linux),
+/// setup\INSTALL-Windows.bat <command> (Windows). AIW_SETUP_PROGRAM replaces the program (tests).
+/// Một lệnh của chương trình cài, các câu trả lời của trang là biến môi trường: setup/install-steps.sh <lệnh> (Mac, Linux),
+/// setup\INSTALL-Windows.bat <lệnh> (Windows). AIW_SETUP_PROGRAM thay chương trình đó (bài kiểm).
+fn install_program(command: &str, env: &HashMap<String, String>) -> Command {
+    let setup = setup_dir();
+    let mut c = if let Some(p) = std::env::var_os("AIW_SETUP_PROGRAM") {
+        Command::new(p)
+    } else if cfg!(windows) {
         let mut c = Command::new("cmd.exe");
-        c.arg("/d").arg("/c").arg(setup.join("INSTALL-Windows.bat")).args(args);
+        c.arg("/d").arg("/c").arg(setup.join("INSTALL-Windows.bat"));
         c
     } else {
         let mut c = Command::new("/bin/bash");
-        c.arg(setup.join("install-steps.sh")).args(args);
+        c.arg(setup.join("install-steps.sh"));
         c
+    };
+    c.arg(command).envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if setup.is_dir() {
+        c.current_dir(&setup);
     }
+    c
 }
 
-/// Lines of one stream, each fed to the shared run and sent to the page.
-/// Các dòng của một luồng, mỗi dòng đưa vào lượt chung và gửi cho trang.
-fn pump(stream: impl Read + Send + 'static, run: Arc<Mutex<StepRun>>, app: AppHandle) -> std::thread::JoinHandle<()> {
+/// Every line of one stream, to `each`, until the stream ends.
+/// Mọi dòng của một luồng, đưa cho `each`, tới khi luồng hết.
+fn lines(stream: impl Read + Send + 'static, each: impl Fn(String) + Send + 'static) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
@@ -144,67 +157,329 @@ fn pump(stream: impl Read + Send + 'static, run: Arc<Mutex<StepRun>>, app: AppHa
             if buf.last() == Some(&b'\n') {
                 buf.pop();
             }
-            let line = String::from_utf8_lossy(&buf).into_owned();
+            each(String::from_utf8_lossy(&buf).into_owned());
             buf.clear();
-            let view = {
-                let mut r = run.lock().unwrap();
-                r.take(&line);
-                RunView::from(&*r)
-            };
-            let _ = app.emit("run", view);
         }
     })
 }
 
-/// Starts the install with the page's answers as arguments; the state comes back as "run" events, the last one with an outcome.
-/// Bắt đầu cài, các câu trả lời của trang là tham số; trạng thái gửi lại qua sự kiện "run", sự kiện cuối có kết quả.
-#[tauri::command]
-fn install(app: AppHandle, args: Vec<String>) -> Result<(), String> {
-    let mut child = install_program(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let run = Arc::new(Mutex::new(StepRun::new()));
-    let out = pump(child.stdout.take().unwrap(), run.clone(), app.clone());
-    let err = pump(child.stderr.take().unwrap(), run.clone(), app.clone());
+/// Runs a command and its two streams; `each` gets every line, `end` the exit code once both streams are over.
+/// Chạy một lệnh cùng hai luồng của nó; `each` nhận mọi dòng, `end` nhận mã thoát khi cả hai luồng đã hết.
+fn run_lines(
+    mut cmd: Command,
+    each: impl Fn(String) + Send + Sync + 'static,
+    end: impl FnOnce(i32) + Send + 'static,
+) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let each = Arc::new(each);
+    let e1 = each.clone();
+    let out = lines(child.stdout.take().unwrap(), move |l| e1(l));
+    let e2 = each.clone();
+    let err = lines(child.stderr.take().unwrap(), move |l| e2(l));
     std::thread::spawn(move || {
         let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
         let _ = out.join();
         let _ = err.join();
-        let view = {
-            let mut r = run.lock().unwrap();
-            r.end(status);
-            RunView::from(&*r)
-        };
-        let _ = app.emit("run", view);
+        end(status);
     });
     Ok(())
 }
 
-/// The language the page starts in: AI_WORKER_LANG, else the system's.
-/// Ngôn ngữ trang mở đầu: AI_WORKER_LANG, không thì của hệ điều hành.
+#[derive(Serialize, Clone)]
+struct JobLine {
+    job: String,
+    line: String,
+}
+
+#[derive(Serialize, Clone)]
+struct JobEnd {
+    job: String,
+    status: i32,
+}
+
+/// The install: "install" of the install program, its lines read with aiw-steps; the state comes back as "run" events, the
+/// last one with running false.
+/// Việc cài: lệnh "install" của chương trình cài, các dòng đọc bằng aiw-steps; trạng thái gửi lại qua sự kiện "run", sự kiện
+/// cuối có running là false.
 #[tauri::command]
-fn language() -> String {
-    let lang = std::env::var("AI_WORKER_LANG").or_else(|_| std::env::var("LANG")).unwrap_or_default();
-    if lang.starts_with("vi") { "vi".into() } else { "en".into() }
+fn install(app: AppHandle, env: HashMap<String, String>) -> Result<(), String> {
+    let run = Arc::new(Mutex::new(StepRun::new()));
+    let (r1, a1) = (run.clone(), app.clone());
+    run_lines(
+        install_program("install", &env),
+        move |line| {
+            let view = {
+                let mut r = r1.lock().unwrap();
+                r.take(&line);
+                RunView::of(&r, true)
+            };
+            let _ = a1.emit("run", view);
+        },
+        move |status| {
+            let view = {
+                let mut r = run.lock().unwrap();
+                r.end(status);
+                RunView::of(&r, false)
+            };
+            let _ = app.emit("run", view);
+        },
+    )
+}
+
+/// Any other command of the install program (probe, desktop, codex, cursor): its plain lines come back as "job-line"
+/// events and its exit code as "job-end", both with the page's name for the job.
+/// Các lệnh khác của chương trình cài (probe, desktop, codex, cursor): các dòng gửi lại qua sự kiện "job-line" và mã thoát
+/// qua "job-end", cả hai kèm tên việc do trang đặt.
+#[tauri::command]
+fn steps(app: AppHandle, job: String, command: String, env: HashMap<String, String>) -> Result<(), String> {
+    let (a1, j1) = (app.clone(), job.clone());
+    run_lines(
+        install_program(&command, &env),
+        move |line| {
+            let _ = a1.emit("job-line", JobLine { job: j1.clone(), line });
+        },
+        move |status| {
+            let _ = app.emit("job-end", JobEnd { job, status });
+        },
+    )
+}
+
+/// A program the install found (claude auth login, codex login): no input, no output kept; its exit code comes back as
+/// "job-end". It must be an absolute path to a file.
+/// Một chương trình phần cài đã tìm thấy (claude auth login, codex login): không nhập, không giữ đầu ra; mã thoát gửi lại qua
+/// "job-end". Nó phải là đường dẫn tuyệt đối tới một file.
+#[tauri::command]
+fn exec(app: AppHandle, job: String, program: String, args: Vec<String>) -> Result<(), String> {
+    if !Path::new(&program).is_absolute() || !Path::new(&program).is_file() {
+        return Err(format!("not a program: {program}"));
+    }
+    let mut child = Command::new(&program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        let _ = app.emit("job-end", JobEnd { job, status });
+    });
+    Ok(())
+}
+
+/// Opens a web page (https), a settings page (x-apple.systempreferences), a file, or an app by name (Mac).
+/// Mở một trang web (https), một trang cài đặt (x-apple.systempreferences), một file, hoặc một app theo tên (Mac).
+#[tauri::command]
+fn open(target: String, app: Option<String>) -> Result<(), String> {
+    let ok = target.starts_with("https://")
+        || target.starts_with("x-apple.systempreferences:")
+        || target.starts_with("ms-settings:")
+        || Path::new(&target).is_absolute()
+        || (target.is_empty() && app.is_some());
+    if !ok {
+        return Err(format!("will not open: {target}"));
+    }
+    let mut c = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/open");
+        if let Some(a) = &app {
+            c.arg("-a").arg(a);
+        }
+        c
+    } else if cfg!(windows) {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/d", "/c", "start", ""]);
+        c
+    } else {
+        Command::new("xdg-open")
+    };
+    if !target.is_empty() {
+        c.arg(&target);
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Runs the location app once as the plugin does (open -W -n <app> --args <file>), so macOS shows its Allow box, and returns
+/// what it wrote: read again every second for up to 35 seconds, since open -W sometimes returns at once.
+/// Chạy app định vị một lần như plugin chạy (open -W -n <app> --args <file>), để macOS hiện hộp Allow, rồi trả về những gì app
+/// ghi: đọc lại mỗi giây, tối đa 35 giây, vì open -W có lúc trả về ngay.
+#[tauri::command]
+async fn locate(app_path: String) -> Result<String, String> {
+    if !cfg!(target_os = "macos") || !Path::new(&app_path).is_absolute() {
+        return Err("location is only asked on a Mac".into());
+    }
+    let file = std::env::temp_dir().join(format!("ai-worker-locate-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let status = Command::new("/usr/bin/open")
+        .args(["-W", "-n", &app_path, "--args"])
+        .arg(&file)
+        .status()
+        .map_err(|e| e.to_string())?;
+    let _ = status;
+    let mut answer = String::new();
+    for _ in 0..35 {
+        answer = std::fs::read_to_string(&file).unwrap_or_default();
+        if !answer.trim().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let _ = std::fs::remove_file(&file);
+    Ok(answer)
+}
+
+/// The name macOS shows for an app (its CFBundleName): the location app's Allow box carries it.
+/// Tên macOS hiện cho một app (CFBundleName của nó): hộp Allow của app định vị mang tên này.
+#[tauri::command]
+fn app_name(app_path: String) -> String {
+    let plist = std::fs::read_to_string(Path::new(&app_path).join("Contents/Info.plist")).unwrap_or_default();
+    plist
+        .split("<key>CFBundleName</key>")
+        .nth(1)
+        .and_then(|rest| rest.split("<string>").nth(1))
+        .and_then(|s| s.split("</string>").next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "AI Worker".into())
+}
+
+/// Puts text on the clipboard.
+/// Đưa chữ vào bộ nhớ tạm.
+#[tauri::command]
+fn copy(text: String) -> Result<(), String> {
+    let mut c = if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/pbcopy")
+    } else if cfg!(windows) {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"]);
+        c
+    } else {
+        let mut c = Command::new("xclip");
+        c.args(["-selection", "clipboard"]);
+        c
+    };
+    let mut child = c.stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    child.wait().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// What the page needs to start: the language (AI_WORKER_LANG, else the system's), the installer's version, the system.
+/// Những gì trang cần lúc đầu: ngôn ngữ (AI_WORKER_LANG, không thì của hệ điều hành), phiên bản bộ cài, hệ điều hành.
+#[derive(Serialize)]
+struct Info {
+    language: String,
+    version: String,
+    os: &'static str,
+}
+
+#[tauri::command]
+fn info() -> Info {
+    let lang = std::env::var("AI_WORKER_LANG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(system_language)
+        .unwrap_or_default();
+    Info {
+        language: if lang.starts_with("vi") { "vi".into() } else { "en".into() },
+        version: version(),
+        os: std::env::consts::OS,
+    }
+}
+
+/// The system's first language: the Mac's AppleLanguages, else LANG.
+/// Ngôn ngữ đầu tiên của hệ điều hành: AppleLanguages của Mac, không thì LANG.
+fn system_language() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.split('"').nth(1).map(str::to_string);
+        if first.is_some() {
+            return first;
+        }
+    }
+    std::env::var("LANG").ok()
+}
+
+/// The installer's version: CFBundleShortVersionString of the app on a Mac, else a "version" file in the resources.
+/// Phiên bản bộ cài: CFBundleShortVersionString của app trên Mac, không thì file "version" trong thư mục đi kèm.
+fn version() -> String {
+    let res = resources();
+    if let Ok(plist) = std::fs::read_to_string(res.join("../Info.plist")) {
+        if let Some(rest) = plist.split("<key>CFBundleShortVersionString</key>").nth(1) {
+            if let Some(v) = rest.split("<string>").nth(1).and_then(|s| s.split("</string>").next()) {
+                return v.trim().to_string();
+            }
+        }
+    }
+    std::fs::read_to_string(res.join("version")).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// Asks before the window closes while this is true (the install is running): the page gets "close-requested" and decides.
+/// Hỏi trước khi đóng cửa sổ khi giá trị này là true (đang cài): trang nhận "close-requested" và quyết định.
+static GUARD_CLOSE: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn guard_close(on: bool) {
+    GUARD_CLOSE.store(on, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn set_title(app: AppHandle, title: String) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_title(&title);
+    }
+}
+
+/// AIW_SETUP_WINDOW=classic runs the window this shell replaces, when it ships next to it as <this program>-classic.
+/// AIW_SETUP_WINDOW=classic chạy cửa sổ cũ mà vỏ này thay, khi nó đi kèm dưới tên <chương trình này>-classic.
+fn classic_window() {
+    if std::env::var("AIW_SETUP_WINDOW").as_deref() != Ok("classic") {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut name = exe.file_stem().unwrap_or_default().to_os_string();
+    name.push("-classic");
+    let mut classic = exe.with_file_name(name);
+    if let Some(ext) = exe.extension() {
+        classic.set_extension(ext);
+    }
+    if classic.is_file() {
+        let status = Command::new(classic).args(std::env::args_os().skip(1)).status();
+        std::process::exit(status.ok().and_then(|s| s.code()).unwrap_or(1));
+    }
 }
 
 fn main() {
+    classic_window();
     let mut context = tauri::generate_context!();
     let built_in = context.set_assets(Box::new(EmptyAssets));
     context.set_assets(Box::new(UiFolder { dir: ui_dir(), built_in }));
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![install, language])
+        .invoke_handler(tauri::generate_handler![install, steps, exec, open, locate, app_name, copy, info, guard_close, quit, set_title])
         .setup(|app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Install AI Worker")
                 .inner_size(760.0, 560.0)
                 .resizable(false)
+                .maximizable(false)
+                .center()
                 .build()?;
-            let _ = app.get_webview_window("main");
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if GUARD_CLOSE.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.emit("close-requested", ());
+                } else {
+                    window.app_handle().exit(0);
+                }
+            }
         })
         .run(context)
         .expect("the setup window could not start");
