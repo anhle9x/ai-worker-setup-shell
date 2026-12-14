@@ -40,7 +40,29 @@ fn ui_dir() -> PathBuf {
 /// The folder of the install scripts: AIW_SETUP_DIR when set, else "setup" in the resources.
 /// Thư mục các script cài: AIW_SETUP_DIR nếu có, không thì "setup" trong thư mục đi kèm.
 fn setup_dir() -> PathBuf {
-    std::env::var_os("AIW_SETUP_DIR").map(PathBuf::from).unwrap_or_else(|| resources().join("setup"))
+    if let Some(d) = std::env::var_os("AIW_SETUP_DIR") {
+        return PathBuf::from(d);
+    }
+    // on Windows the program itself sits in the setup folder, next to install-steps.ps1
+    // trên Windows chính chương trình nằm trong thư mục setup, cạnh install-steps.ps1
+    let res = resources();
+    if res.join("setup").is_dir() {
+        res.join("setup")
+    } else {
+        res
+    }
+}
+
+/// No console window for a program started from here (Windows); nothing elsewhere.
+/// Không mở cửa sổ dòng lệnh cho chương trình chạy từ đây (Windows); nơi khác không làm gì.
+fn no_console(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
 }
 
 /// The pages, read from the ui folder at run time; the page built into the program says the folder is missing.
@@ -132,14 +154,15 @@ fn install_program(command: &str, env: &HashMap<String, String>) -> Command {
     let mut c = if let Some(p) = std::env::var_os("AIW_SETUP_PROGRAM") {
         Command::new(p)
     } else if cfg!(windows) {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/d").arg("/c").arg(setup.join("INSTALL-Windows.bat"));
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(setup.join("install-steps.ps1"));
         c
     } else {
         let mut c = Command::new("/bin/bash");
         c.arg(setup.join("install-steps.sh"));
         c
     };
+    no_console(&mut c);
     c.arg(command).envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if setup.is_dir() {
         c.current_dir(&setup);
@@ -253,7 +276,7 @@ fn exec(app: AppHandle, job: String, program: String, args: Vec<String>) -> Resu
     if !Path::new(&program).is_absolute() || !Path::new(&program).is_file() {
         return Err(format!("not a program: {program}"));
     }
-    let mut child = Command::new(&program)
+    let mut child = no_console(&mut Command::new(&program))
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -295,6 +318,7 @@ fn open(target: String, app: Option<String>) -> Result<(), String> {
     if !target.is_empty() {
         c.arg(&target);
     }
+    no_console(&mut c);
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -357,7 +381,7 @@ fn copy(text: String) -> Result<(), String> {
         c.args(["-selection", "clipboard"]);
         c
     };
-    let mut child = c.stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut child = no_console(&mut c).stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     use std::io::Write;
     child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     child.wait().map(|_| ()).map_err(|e| e.to_string())
@@ -370,6 +394,7 @@ struct Info {
     language: String,
     version: String,
     os: &'static str,
+    auto: bool,
 }
 
 #[tauri::command]
@@ -383,6 +408,7 @@ fn info() -> Info {
         language: if lang.starts_with("vi") { "vi".into() } else { "en".into() },
         version: version(),
         os: std::env::consts::OS,
+        auto: std::env::var("AIW_SETUP_AUTO").as_deref() == Ok("1"),
     }
 }
 
@@ -397,7 +423,25 @@ fn system_language() -> Option<String> {
             return first;
         }
     }
+    if cfg!(windows) {
+        let out = no_console(Command::new("powershell.exe").args(["-NoProfile", "-Command", "(Get-UICulture).Name"])).output().ok()?;
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
     std::env::var("LANG").ok()
+}
+
+/// For the tests that click through the window by themselves (AIW_SETUP_AUTO=1): one line added to the file AIW_SETUP_LOG.
+/// Cho các bài thử tự bấm qua cửa sổ (AIW_SETUP_AUTO=1): thêm một dòng vào file AIW_SETUP_LOG.
+#[tauri::command]
+fn log(line: String) {
+    let Some(file) = std::env::var_os("AIW_SETUP_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 /// The installer's version: CFBundleShortVersionString of the app on a Mac, else a "version" file in the resources.
@@ -460,7 +504,7 @@ fn main() {
     let built_in = context.set_assets(Box::new(EmptyAssets));
     context.set_assets(Box::new(UiFolder { dir: ui_dir(), built_in }));
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![install, steps, exec, open, locate, app_name, copy, info, guard_close, quit, set_title])
+        .invoke_handler(tauri::generate_handler![install, steps, exec, open, locate, app_name, copy, info, guard_close, quit, set_title, log])
         .setup(|app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Install AI Worker")
@@ -482,7 +526,12 @@ fn main() {
             }
         })
         .run(context)
-        .expect("the setup window could not start");
+        .unwrap_or_else(|e| {
+            // 9: the installers run their older window instead (no WebView2, no desktop)
+            // 9: bộ cài chạy cửa sổ cũ thay vào (không có WebView2, không có màn hình)
+            eprintln!("the setup window could not start: {e}");
+            std::process::exit(9);
+        });
 }
 
 /// A stand-in while the built-in pages are taken out of the context.
