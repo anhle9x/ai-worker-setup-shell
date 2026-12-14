@@ -1,0 +1,11 @@
+[package]
+name = "aiw-steps"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Reads the @@ lines of the AI Worker install into the state of the setup window"
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"

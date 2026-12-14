@@ -1,0 +1,49 @@
+{
+  "about": "The lines that carry a value for the Done screen. Rules: docs/SETUP-WINDOW.md",
+  "cases": [
+    {
+      "name": "notes and commands to paste are kept in order",
+      "lines": ["@@note First note", "@@manual claude plugin marketplace add /tmp/x", "@@note Second note", "@@manual /plugin install ai-worker@ai-worker"],
+      "expect": {"notes": ["First note", "Second note"], "manual": ["claude plugin marketplace add /tmp/x", "/plugin install ai-worker@ai-worker"]}
+    },
+    {
+      "name": "an empty note or command is left out",
+      "lines": ["@@note", "@@note   ", "@@manual", "@@manual "],
+      "expect": {}
+    },
+    {
+      "name": "a value loses the spaces around it",
+      "lines": ["@@note   Remote support: choose Share  ", "@@board  Codex, Cursor "],
+      "expect": {"notes": ["Remote support: choose Share"], "board": "Codex, Cursor"}
+    },
+    {
+      "name": "the sign-ins, the page, the location app and the board",
+      "lines": ["@@codex-login /usr/local/bin/codex", "@@gemini-login C:\\Users\\an\\.local\\bin\\agy.cmd",
+                "@@page /home/an/.local/share/ai-worker/web/index.html", "@@locate /Users/an/Library/Application Support/AI Worker/Where.app",
+                "@@board Claude Code"],
+      "expect": {"codex": "/usr/local/bin/codex", "gemini": "C:\\Users\\an\\.local\\bin\\agy.cmd",
+                 "page": "/home/an/.local/share/ai-worker/web/index.html", "locate": "/Users/an/Library/Application Support/AI Worker/Where.app",
+                 "board": "Claude Code"}
+    },
+    {
+      "name": "the last value wins",
+      "lines": ["@@page /a.html", "@@page /b.html", "@@codex-login /x/codex", "@@codex-login /y/codex"],
+      "expect": {"page": "/b.html", "codex": "/y/codex"}
+    },
+    {
+      "name": "the number of skills",
+      "lines": ["@@skills 31"],
+      "expect": {"skills": 31}
+    },
+    {
+      "name": "a number of skills that is not a number is 0",
+      "lines": ["@@skills 31", "@@skills many"],
+      "expect": {"skills": 0}
+    },
+    {
+      "name": "Google Chrome is missing",
+      "lines": ["@@chrome"],
+      "expect": {"chrome": true}
+    }
+  ]
+}

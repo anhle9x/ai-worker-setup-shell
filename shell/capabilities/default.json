@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The setup window may listen to the install and call the shell's own commands",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

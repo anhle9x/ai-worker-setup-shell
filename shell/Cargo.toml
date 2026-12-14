@@ -1,0 +1,19 @@
+[package]
+name = "ai-worker-setup"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The window of the AI Worker setup: a thin shell that shows the pages of a ui folder and runs the install"
+
+[[bin]]
+name = "ai-worker-setup"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aiw-steps = { path = "../crates/aiw-steps" }

@@ -1,0 +1,25 @@
+{
+  "about": "Plain lines go to the log; so do @@ lines no window knows. Rules: docs/SETUP-WINDOW.md",
+  "cases": [
+    {
+      "name": "plain lines go to the log, in order",
+      "lines": ["Copying AI Worker...", "", "  done"],
+      "expect": {"log": ["Copying AI Worker...", "", "  done"]}
+    },
+    {
+      "name": "an @@ line nobody knows goes to the log as it is",
+      "lines": ["@@unknown x", "@@", "@@Done ok", "@@ step name"],
+      "expect": {"log": ["@@unknown x", "@@", "@@Done ok", "@@ step name"]}
+    },
+    {
+      "name": "a Windows line end, a NUL and a byte order mark are taken off",
+      "lines": ["@@steps a\r", "\ufeff@@step a", "plain\r", "@@note x\u0000y"],
+      "expect": {"steps": ["a=running"], "log": ["plain"], "notes": ["xy"]}
+    },
+    {
+      "name": "an @@ line in the middle of a line is a plain line",
+      "lines": ["see @@done ok"],
+      "expect": {"log": ["see @@done ok"]}
+    }
+  ]
+}

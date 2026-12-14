@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/aiw-steps", "shell"]
+resolver = "2"
+
+[profile.release]
+# A small file to download: the shell is a thin window, speed does not matter.
+# File tải về nhỏ: vỏ chỉ là một cửa sổ mỏng, tốc độ không quan trọng.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

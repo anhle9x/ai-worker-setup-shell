@@ -1,0 +1,40 @@
+{
+  "about": "@@done: how the install ended, and what it does to the steps. Rules: docs/SETUP-WINDOW.md",
+  "cases": [
+    {
+      "name": "done ok: the running step is done, the steps that never ran leave the list",
+      "lines": ["@@steps name copy network lead", "@@step name", "@@step lead", "@@done ok"],
+      "expect": {"steps": ["name=done", "lead=done"], "outcome": "ok"}
+    },
+    {
+      "name": "done manual is like ok for the steps",
+      "lines": ["@@steps copy plugin helpers", "@@step copy", "@@manual /plugin install ai-worker@ai-worker", "@@done manual"],
+      "expect": {"steps": ["copy=done"], "manual": ["/plugin install ai-worker@ai-worker"], "outcome": "manual"}
+    },
+    {
+      "name": "done fail: the running step failed, the waiting ones stay",
+      "lines": ["@@steps name copy lead", "@@step name", "@@step copy", "@@done fail"],
+      "expect": {"steps": ["name=done", "copy=failed", "lead=waiting"], "outcome": "fail"}
+    },
+    {
+      "name": "an unknown ending is a failure",
+      "lines": ["@@steps a", "@@step a", "@@done maybe"],
+      "expect": {"steps": ["a=failed"], "outcome": "fail"}
+    },
+    {
+      "name": "done with no word is a failure",
+      "lines": ["@@done"],
+      "expect": {"outcome": "fail"}
+    },
+    {
+      "name": "the first ending counts",
+      "lines": ["@@steps a b", "@@step a", "@@done fail", "@@done ok"],
+      "expect": {"steps": ["a=failed", "b=waiting"], "outcome": "fail"}
+    },
+    {
+      "name": "lines after the ending are still read",
+      "lines": ["@@done ok", "@@note Codex: open it, type /hooks", "@@page /p.html", "after"],
+      "expect": {"outcome": "ok", "notes": ["Codex: open it, type /hooks"], "page": "/p.html", "log": ["after"]}
+    }
+  ]
+}

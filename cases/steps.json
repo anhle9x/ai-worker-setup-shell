@@ -1,0 +1,40 @@
+{
+  "about": "@@steps and @@step: the list of steps and which one runs. Rules: docs/SETUP-WINDOW.md",
+  "cases": [
+    {
+      "name": "steps are listed, all waiting",
+      "lines": ["@@steps name copy lead skills"],
+      "expect": {"steps": ["name=waiting", "copy=waiting", "lead=waiting", "skills=waiting"]}
+    },
+    {
+      "name": "a step runs, the one before it is done",
+      "lines": ["@@steps name copy lead", "@@step name", "@@step copy"],
+      "expect": {"steps": ["name=done", "copy=running", "lead=waiting"]}
+    },
+    {
+      "name": "a step may be skipped: it stays waiting",
+      "lines": ["@@steps name copy network lead", "@@step name", "@@step lead"],
+      "expect": {"steps": ["name=done", "copy=waiting", "network=waiting", "lead=running"]}
+    },
+    {
+      "name": "a step the list did not announce goes before the steps still waiting",
+      "lines": ["@@steps copy plugin helpers devtools", "@@step copy", "@@step plugin", "@@step helpers", "@@step board"],
+      "expect": {"steps": ["copy=done", "plugin=done", "helpers=done", "board=running", "devtools=waiting"]}
+    },
+    {
+      "name": "an unannounced step with nothing waiting goes last",
+      "lines": ["@@steps a", "@@step a", "@@step b"],
+      "expect": {"steps": ["a=done", "b=running"]}
+    },
+    {
+      "name": "a step before any list starts the list",
+      "lines": ["@@step name"],
+      "expect": {"steps": ["name=running"]}
+    },
+    {
+      "name": "a new list replaces the old one",
+      "lines": ["@@steps a b", "@@step a", "@@steps c  d"],
+      "expect": {"steps": ["c=waiting", "d=waiting"]}
+    }
+  ]
+}

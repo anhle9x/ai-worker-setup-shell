@@ -1,0 +1,103 @@
+# Tests aiw-steps on the shared @@ cases, then builds the setup window for the four targets the AI Worker installers need:
+# macOS universal (Apple chip and Intel), Windows x64, Linux amd64 and Linux arm64. A v* tag also makes a release with the files
+# and SHA256SUMS, which the AI Worker repository pins (like the Viewer).
+# Kiểm aiw-steps trên các ca @@ dùng chung, rồi dựng cửa sổ cài cho bốn đích mà bộ cài AI Worker cần: macOS universal (chip Apple
+# và Intel), Windows x64, Linux amd64 và Linux arm64. Một tag v* còn tạo bản phát hành kèm các file và SHA256SUMS, repo AI Worker
+# ghim theo đó (như Viewer).
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the @@ reader on the shared cases
+        run: cargo test -p aiw-steps
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-latest
+          - name: windows-x64
+            os: windows-latest
+          # 22.04: the oldest Ubuntu AI Worker supports, so the file runs on the newer ones too
+          # 22.04: bản Ubuntu cũ nhất AI Worker hỗ trợ, để file chạy được trên các bản mới hơn
+          - name: linux-amd64
+            os: ubuntu-22.04
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries for the window (WebKitGTK 4.1)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+      - name: Build (macOS, both chips)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release -p ai-worker-setup --target aarch64-apple-darwin
+          cargo build --release -p ai-worker-setup --target x86_64-apple-darwin
+          mkdir -p out
+          lipo -create -output out/ai-worker-setup \
+            target/aarch64-apple-darwin/release/ai-worker-setup target/x86_64-apple-darwin/release/ai-worker-setup
+          lipo -info out/ai-worker-setup
+      - name: Build (Windows, Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build --release -p ai-worker-setup
+          mkdir -p out
+          if [ "$RUNNER_OS" = Windows ]; then cp target/release/ai-worker-setup.exe out/; else cp target/release/ai-worker-setup out/; fi
+      - name: Size and what it links to
+        shell: bash
+        run: |
+          ls -l out
+          case "$RUNNER_OS" in
+            macOS) otool -L out/ai-worker-setup ;;
+            Linux) file out/ai-worker-setup; ldd out/ai-worker-setup | grep -E 'webkit|gtk|libc\.' ;;
+            Windows) file out/ai-worker-setup.exe || true ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-worker-setup-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+      - name: Name the files by target and sum them
+        run: |
+          mkdir rel
+          for d in dl/*; do
+            t=${d#dl/ai-worker-setup-}
+            for f in "$d"/*; do
+              case "$f" in *.exe) cp "$f" "rel/ai-worker-setup-$t.exe" ;; *) cp "$f" "rel/ai-worker-setup-$t" ;; esac
+            done
+          done
+          (cd rel && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" rel/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Setup window shell $GITHUB_REF_NAME"
