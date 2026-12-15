@@ -180,6 +180,11 @@ fn lines(stream: impl Read + Send + 'static, each: impl Fn(String) + Send + 'sta
             if buf.last() == Some(&b'\n') {
                 buf.pop();
             }
+            // Windows programs end their lines with \r\n: the \r is not part of the line
+            // chương trình Windows kết thúc dòng bằng \r\n: \r không thuộc về dòng
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
             each(String::from_utf8_lossy(&buf).into_owned());
             buf.clear();
         }
